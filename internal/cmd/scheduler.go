@@ -70,9 +70,11 @@ func SchedulerCmd(ctx context.Context) *cobra.Command {
 				return err
 			}
 
-			// Eval lua so that we don't keep parsing it
-			luaSha, err := evalScript(ctx, redis)
-			if err != nil {
+			// Load the lock script up front so a broken locks Redis fails startup.
+			// Later calls go through lockScript.Run, which falls back to EVAL when
+			// Redis has lost its script cache (e.g. it restarted after us).
+			lockScript := newLockScript()
+			if err := lockScript.Load(ctx, redis).Err(); err != nil {
 				return err
 			}
 
@@ -109,12 +111,12 @@ func SchedulerCmd(ctx context.Context) *cobra.Command {
 			s := gocron.NewScheduler(time.UTC)
 			s.SetMaxConcurrentJobs(8, gocron.WaitMode)
 
-			_, _ = s.Every(5).Seconds().Do(func() { enqueueAccounts(ctx, logger, statsd, db, redis, luaSha, notifQueue) })
+			_, _ = s.Every(5).Seconds().Do(func() { enqueueAccounts(ctx, logger, statsd, db, redis, lockScript, notifQueue) })
 			_, _ = s.Every(5).Seconds().Do(func() { enqueueSubreddits(ctx, logger, statsd, db, []rmq.Queue{subredditQueue, trendingQueue}) })
 			_, _ = s.Every(5).Seconds().Do(func() { enqueueUsers(ctx, logger, statsd, db, userQueue) })
 			_, _ = s.Every(5).Seconds().Do(func() { cleanQueues(logger, queue) })
 			_, _ = s.Every(5).Seconds().Do(func() { enqueueStuckAccounts(ctx, logger, statsd, db, stuckNotificationsQueue) })
-			_, _ = s.Every(5).Seconds().Do(func() { enqueueLiveActivities(ctx, logger, statsd, db, redis, luaSha, liveActivitiesQueue) })
+			_, _ = s.Every(5).Seconds().Do(func() { enqueueLiveActivities(ctx, logger, statsd, db, redis, lockScript, liveActivitiesQueue) })
 			_, _ = s.Every(1).Minute().Do(func() { reportStats(ctx, logger, statsd, db) })
 			_, _ = s.Every(1).Minute().Do(func() { pruneLiveActivities(ctx, logger, db) })
 			//_, _ = s.Every(1).Minute().Do(func() { pruneAccounts(ctx, logger, db) })
@@ -134,10 +136,9 @@ func SchedulerCmd(ctx context.Context) *cobra.Command {
 	return cmd
 }
 
-func evalScript(ctx context.Context, redis *redis.Client) (string, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
+// newLockScript returns the Lua script that takes a batch of IDs and returns
+// only those it could acquire a lock for.
+func newLockScript() *redis.Script {
 	lua := fmt.Sprintf(`
 		local retv={}
 
@@ -151,10 +152,10 @@ func evalScript(ctx context.Context, redis *redis.Client) (string, error) {
 		return retv
 	`, domain.NotificationCheckTimeout.Seconds())
 
-	return redis.ScriptLoad(ctx, lua).Result()
+	return redis.NewScript(lua)
 }
 
-func enqueueLiveActivities(ctx context.Context, logger *zap.Logger, statsd statsd.ClientInterface, pool *pgxpool.Pool, redisConn *redis.Client, luaSha string, queue rmq.Queue) {
+func enqueueLiveActivities(ctx context.Context, logger *zap.Logger, statsd statsd.ClientInterface, pool *pgxpool.Pool, redisConn *redis.Client, lockScript *redis.Script, queue rmq.Queue) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -197,7 +198,7 @@ func enqueueLiveActivities(ctx context.Context, logger *zap.Logger, statsd stats
 		return
 	}
 
-	batch, err := redisConn.EvalSha(ctx, luaSha, []string{"locks:live-activities"}, ats).StringSlice()
+	batch, err := lockScript.Run(ctx, redisConn, []string{"locks:live-activities"}, ats).StringSlice()
 	if err != nil {
 		logger.Error("failed to lock live activities", zap.Error(err))
 		return
@@ -461,7 +462,7 @@ func enqueueStuckAccounts(ctx context.Context, logger *zap.Logger, statsd statsd
 	}
 }
 
-func enqueueAccounts(ctx context.Context, logger *zap.Logger, statsd statsd.ClientInterface, pool *pgxpool.Pool, redisConn *redis.Client, luaSha string, queue rmq.Queue) {
+func enqueueAccounts(ctx context.Context, logger *zap.Logger, statsd statsd.ClientInterface, pool *pgxpool.Pool, redisConn *redis.Client, lockScript *redis.Script, queue rmq.Queue) {
 	if enqueueAccountsMutex.TryLock() {
 		defer enqueueAccountsMutex.Unlock()
 	} else {
@@ -523,7 +524,7 @@ func enqueueAccounts(ctx context.Context, logger *zap.Logger, statsd statsd.Clie
 			case <-time.After(time.Duration(offset) * time.Second): //timeout
 			}
 
-			enqueued, err := redisConn.EvalSha(ctx, luaSha, []string{"locks:accounts"}, candidates).StringSlice()
+			enqueued, err := lockScript.Run(ctx, redisConn, []string{"locks:accounts"}, candidates).StringSlice()
 			if err != nil {
 				logger.Error("failed to check for locked accounts", zap.Error(err))
 			}

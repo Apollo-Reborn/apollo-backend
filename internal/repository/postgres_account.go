@@ -102,6 +102,8 @@ func (p *postgresAccountRepository) GetByRedditID(ctx context.Context, id string
 }
 
 func (p *postgresAccountRepository) CreateOrUpdate(ctx context.Context, acc *domain.Account) error {
+	// Registration seeds the inbox position for new or reactivated accounts.
+	// For active accounts only the worker advances it, after finding replies.
 	query := `
 		INSERT INTO accounts (username, reddit_account_id, access_token, refresh_token, token_expires_at,
 			last_message_id, next_notification_check_at, next_stuck_notification_check_at, is_deleted, development,
@@ -111,7 +113,7 @@ func (p *postgresAccountRepository) CreateOrUpdate(ctx context.Context, acc *dom
 			UPDATE SET access_token = $3,
 				refresh_token = $4,
 				token_expires_at = $5,
-				last_message_id = $6,
+				last_message_id = CASE WHEN accounts.is_deleted THEN EXCLUDED.last_message_id ELSE accounts.last_message_id END,
 				is_deleted = FALSE,
 				reddit_client_id = $8,
 				reddit_client_secret = $9,
